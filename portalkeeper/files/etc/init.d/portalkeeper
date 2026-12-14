@@ -40,6 +40,15 @@ start_service() {
 		return 0
 	fi
 
+	# v1.4.0 起自动认证要先确认门户地址(trusted_portal); 老配置升级后可能没有这一项。
+	# 出于安全不自动回填, 只在日志提示怎么填(状态卡也有醒目提示); 填好「保存并应用」后即生效
+	local trusted_portal portal_url
+	config_get trusted_portal main trusted_portal
+	config_get portal_url main portal_url
+	if [ -z "$trusted_portal" ] && [ -n "$portal_url" ]; then
+		log_line "提示: 尚未确认门户地址 —— 自动认证不会提交凭据; 请在 LuCI「认证设置 → 已确认的门户地址」核对(当前 portal_url=$portal_url)后点「保存并应用」"
+	fi
+
 	procd_open_instance
 	procd_set_param command /usr/bin/portalkeeperd daemon
 	procd_set_param respawn 3600 5 0

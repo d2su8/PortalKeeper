@@ -13,6 +13,7 @@ config portalkeeper 'main'
 	option retry_count '3'
 	option probe_url ''
 	option portal_url ''
+	option trusted_portal ''
 
 config line 'extra'
 	option enabled '0'

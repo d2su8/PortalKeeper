@@ -181,34 +181,71 @@ fn cli_check(rest: &[String]) {
         line.device.clone(),
         std::time::Duration::from_secs(timeout_of(rest)),
     );
-    println!(
-        "联通测试开始: 设备={} 源IP={} 槽位={} 探测网站={}",
-        line.device.as_deref().unwrap_or("自动"),
-        line.source
-            .map(|i| i.to_string())
-            .unwrap_or_else(|| "自动检测".into()),
-        line.ua,
-        if portal::has_custom_probe(&probe_url) {
-            probe_url.trim()
-        } else {
-            "内置(默认)"
+    let targets = portal::check_connectivity(&client, &probe_url);
+    let state = portal::summarize_probes(targets.iter().map(|(_, state)| state.clone()));
+    let (code, verdict, detail, exit_code) = match state {
+        portal::ProbeState::Online => ("online", "已联网", "收到预期的探测响应".into(), 0),
+        portal::ProbeState::Captive(url) => ("captive", "需要门户认证", portal::url_base(&url), 1),
+        portal::ProbeState::Mixed
+            if targets
+                .iter()
+                .any(|(_, state)| *state == portal::ProbeState::Online) =>
+        {
+            (
+                "partial_online",
+                "外网可达，探测结果不一致",
+                "部分地址正常，其他地址发生门户跳转".into(),
+                2,
+            )
         }
-    );
-    let (verdict, detail) = portal::connectivity_test(&client, &probe_url);
-    match verdict {
-        Some(true) => {
-            println!("结论: 已联网(已认证), 无需登录 — {}", detail);
-            exit(0);
-        }
-        Some(false) => {
-            println!("结论: 未认证(被门户劫持), 可执行登录 — {}", detail);
-            exit(1);
-        }
-        None => {
-            println!("结论: 无法判定, 网络可能不通 — {}", detail);
-            exit(2);
-        }
+        portal::ProbeState::Mixed => (
+            "inconclusive",
+            "无法判定",
+            "探测地址跳转到了不同的门户".into(),
+            2,
+        ),
+        portal::ProbeState::Unreachable(error) => ("unreachable", "探测失败", error, 2),
+        portal::ProbeState::Inconclusive => (
+            "inconclusive",
+            "无法判定",
+            "没有收到预期的探测响应".into(),
+            2,
+        ),
+    };
+    if rest.iter().any(|arg| arg == "--json") {
+        let targets: Vec<_> = targets
+            .into_iter()
+            .map(|(target, result)| {
+                let response = match result {
+                    portal::ProbeState::Online => "探测通过".into(),
+                    portal::ProbeState::Captive(url) => {
+                        format!("跳转到 {}", portal::url_base(&url))
+                    }
+                    portal::ProbeState::Unreachable(error) => error,
+                    _ => "响应无结论".into(),
+                };
+                serde_json::json!({ "target": target, "detail": response })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "state": code, "detail": detail, "targets": targets,
+                "device": line.device, "source": line.source.map(|ip| ip.to_string()),
+            })
+        );
+    } else {
+        println!(
+            "联通测试: 设备={} 源IP={}",
+            line.device.as_deref().unwrap_or("自动"),
+            line.source
+                .map(|ip| ip.to_string())
+                .as_deref()
+                .unwrap_or("自动检测")
+        );
+        println!("结论: {verdict} — {detail}");
     }
+    exit(exit_code);
 }
 
 fn cli_login(rest: &[String]) {

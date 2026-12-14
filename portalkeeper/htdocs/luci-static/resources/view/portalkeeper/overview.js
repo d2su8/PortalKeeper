@@ -9,7 +9,7 @@
 var callGetStatus = rpc.declare({ object: 'portalkeeper', method: 'getstatus', expect: {} });
 var callGetIfaces = rpc.declare({ object: 'portalkeeper', method: 'getifaces', expect: {} });
 var callGetIfInfo = rpc.declare({ object: 'portalkeeper', method: 'getifinfo', params: [ 'device', 'source' ], expect: {} });
-var callRunCheck = rpc.declare({ object: 'portalkeeper', method: 'runcheck', params: [ 'device', 'source', 'line' ], expect: {} });
+var callRunCheck = rpc.declare({ object: 'portalkeeper', method: 'runcheck', params: [ 'device', 'source', 'line' ], reject: true, nobatch: true });
 var callGetLog = rpc.declare({ object: 'portalkeeper', method: 'getlog', expect: {} });
 var callClearLog = rpc.declare({ object: 'portalkeeper', method: 'clearlog', expect: {} });
 var callForceOffline = rpc.declare({ object: 'portalkeeper', method: 'force_offline', params: [ 'line' ], expect: {} });
@@ -26,15 +26,13 @@ var REPO_URL = 'https://github.com/d2su8/PortalKeeper';
 var panelView = null;
 var panelKey = null;
 var statusBodyEl = null;     // 状态卡动态部分(运行状态/开关/运行统计, 5 秒轮询重绘)
-var checkDetailEl = null;    // 主线路探测的原始输出
 var panelsBoxEl = null;      // 线路信息
 var offlineOutEl = null;     // 强制下线的执行输出
 var logBoxEl = null;         // 日志面板
 var lastStatus = null;       // 最近一次 getstatus 结果
 var lines = [];              // 线路定义(配置为准, 见 lineDefs)
 var infos = [];              // 每条线路的网卡/IP/MAC
-var checks = [];             // 每条线路最近一次联网探测结果
-var checking = false;        // 网络联通测试进行中
+var checks = {};              // 按线路名保存最近一次手动测试
 var activeTab = 'overview';  // 当前激活的标签页
 
 // 标签页清单(顺序即展示顺序)
@@ -73,7 +71,6 @@ function lineDefs(status) {
 			title: keys[j][1],
 			device: uci.get('portalkeeper', name, 'device') || s.device || '',
 			source: uci.get('portalkeeper', name, 'source') || s.source || '',
-			configuredSource: uci.get('portalkeeper', name, 'source') || '',
 			lastProbe: s.last_probe || '',
 			ua: s.ua || uci.get('portalkeeper', name, 'ua') || (name == 'extra' ? 'mobile' : 'pc'),
 			state: s.state || null,
@@ -84,21 +81,41 @@ function lineDefs(status) {
 	return defs;
 }
 
-// 联通测试结论: 只探测不登录; 返回 [色彩 kind, 中文结论]
-function checkVerdict(out) {
-	if (out == null)
-		return [ 'warning', '尚未测试' ];
+function checkResult(reply) {
+	var output = reply && typeof reply.output == 'string' ? reply.output.trim() : '';
+	if (!output)
+		return { state: 'error', detail: _('路由器没有返回有效的测试结果。') };
 
-	if (out.indexOf('已联网') >= 0 || out.indexOf('已放行') >= 0)
-		return [ 'success', '已联网' ];
+	// 新版守护进程返回结构化结果，兼容旧版路由器留下的文字输出。
+	try {
+		var result = JSON.parse(output);
+		if (result && typeof result.state == 'string' && typeof result.detail == 'string')
+			return result;
+	}
+	catch (e) {}
 
-	if (out.indexOf('未认证') >= 0 || out.indexOf('被劫持') >= 0)
-		return [ 'danger', '未联网(被门户劫持)' ];
+	var summary = output.match(/^结论[:：]\s*(.+)$/m);
+	if (!summary)
+		return { state: 'error', detail: output };
+	var detail = summary[1];
+	var state = /^(已联网|已放行)/.test(detail) ? 'online'
+		: /^(未认证|需要门户认证)/.test(detail) ? 'captive'
+		: /^外网可达/.test(detail) ? 'partial_online' : 'inconclusive';
+	return { state: state, detail: detail };
+}
 
-	if (out.indexOf('无法判定') >= 0)
-		return [ 'warning', '无法判定' ];
-
-	return [ 'warning', '状态未知' ];
+function probeLine(name) {
+	var timer;
+	var timeout = new Promise(function(resolve, reject) {
+		timer = setTimeout(function() { reject(new Error(_('等待路由器返回测试结果超时'))); }, 15000);
+	});
+	// 使用路由器当前保存的线路配置，避免把旧的 DHCP 地址重新作为源地址绑定。
+	var request = Promise.resolve().then(function() { return callRunCheck('', '', name); });
+	return Promise.race([request, timeout]).then(checkResult).catch(function(error) {
+		return { state: 'error', detail: (error && error.message) || String(error) };
+	}).finally(function() {
+		clearTimeout(timer);
+	});
 }
 
 // 彩色 badge(药丸形, 字色用主题语义变量)
@@ -147,16 +164,6 @@ function chip(label, value) {
 	]);
 }
 
-// 网络联通测试按钮: 放在「线路信息」标题行, 只探测不登录
-function checkButton(view) {
-	return E('button', {
-		'class': 'btn cbi-button cbi-button-action',
-		'style': 'margin-left:12px',
-		'title': '网络联通测试: 逐条线路探测是否联网, 不会登录认证',
-		'click': ui.createHandlerFn(view, 'handleCheck')
-	}, _('网络联通测试'));
-}
-
 // 状态行: 左标签(定宽对齐) + 右值, 竖排布局(参考同类插件的状态卡)
 function statusRow(label, valueNode) {
 	return E('div', { 'style': 'display:flex; align-items:flex-start; gap:12px' }, [
@@ -169,59 +176,39 @@ function statusRow(label, valueNode) {
 // (开关态看第一行的复选框本身, 不再单列一行)
 function renderStatusBody(status) {
 	var running = (status && status.daemon_running === true);
+	var confirmed = !!(status && status.trusted_portal);
 	var st = lineStats(status);
 	var statsText = st.has
 		? '掉线 %d 次 · 重连成功 %d 次 · 重连失败 %d 次'.format(st.off, st.ok, st.fail) +
 		  (st.lastFail ? ' · 最近失败: ' + st.lastFail : '')
 		: '暂无数据(守护进程未运行或尚未检测)';
 
-	return E('div', { 'style': 'display:flex; flex-direction:column; gap:6px' }, [
-		statusRow('运行状态', E('span', {
-			'style': 'color:' + vColor(running ? 'success' : 'danger') + '; font-weight:600'
-		}, running ? '运行中' : '未运行')),
-		statusRow('运行统计', E('span', {}, statsText))
-	]);
+	var rows = [];
+	// 未确认门户地址: 自动认证不会提交凭据 —— 放到最上面醒目提示;
+	// 状态卡 5 秒轮询重绘, 保存「已确认的门户地址」后提示会自动消失
+	if (status && !confirmed)
+		rows.push(E('div', { 'style': 'color:' + vColor('danger') + '; font-weight:600' },
+			_('尚未确认门户地址 — 自动认证不会提交凭据。请到「认证设置 → 已确认的门户地址」填写后保存应用')));
+	rows.push(statusRow('运行状态', E('span', {
+		'style': 'color:' + vColor(running ? 'success' : 'danger') + '; font-weight:600'
+	}, running ? '运行中' : '未运行')));
+	rows.push(statusRow('运行统计', E('span', {}, statsText)));
+
+	return E('div', { 'style': 'display:flex; flex-direction:column; gap:6px' }, rows);
 }
 
-// 探测原始输出(折叠)
-function renderCheckDetail(chk) {
-	var out = (chk && chk.output) ? chk.output : null;
-
-	if (!out)
-		return E('span', {});
-
-	return E('details', {}, [
-		E('summary', { 'style': 'cursor:pointer; font-size:12px' }, '查看详细探测日志'),
-		E('pre', {
-			'class': 'cbi-value-field',
-			'style': 'white-space:pre-wrap; max-height:140px; overflow:auto; font-size:12px; padding:6px'
-		}, out)
-	]);
-}
-
-// 探测原始输出(折叠): 单独更新, 不放进 paintStatus ——
-// 5 秒轮询会重绘状态卡, 若连 details 一起重建, 用户展开的日志会被打回收起
-// (新 details 元素默认收起, 表现为「自己回弹」); 探测输出只在测试完成时变化,
-// 没有跟着轮询重绘的必要
-function paintCheckDetail(index) {
-	if (!checkDetailEl)
-		return;
-
-	// 记住展开状态: 之前是展开的, 更新后保持展开(新日志到了直接看到)
-	var wasOpen = false;
-	var old = checkDetailEl.querySelector('details');
-
-	if (old)
-		wasOpen = old.open;
-
-	checkDetailEl.innerHTML = '';
-	checkDetailEl.appendChild(renderCheckDetail(checks[index || 0]));
-
-	if (wasOpen) {
-		var now = checkDetailEl.querySelector('details');
-		if (now)
-			now.open = true;
+function renderCheckResult(check) {
+	if (!check)
+		return '';
+	var details = [ check.detail || '' ];
+	if (Array.isArray(check.targets)) {
+		details = details.concat(check.targets.map(function(target) {
+			return target.target + ' · ' + target.detail;
+		}));
 	}
+
+	return E('div', { 'class': 'pk-line-result', 'role': 'status' },
+		details.filter(Boolean).map(function(detail) { return E('div', {}, detail); }));
 }
 
 function lineCol(def, info, chk, view) {
@@ -229,26 +216,42 @@ function lineCol(def, info, chk, view) {
 		online: [ 'success', _('已在线') ],
 		retrying: [ 'warning', _('等待重试') ],
 		exhausted: [ 'danger', _('重试已暂停') ],
+		untrusted: [ 'danger', _('门户未确认') ],
 		unreachable: [ 'warning', _('探测无结论') ],
 		'no-credentials': [ 'warning', _('待配置') ]
 	};
-	var verdict = chk ? checkVerdict(chk.output) : (states[def.state] || [ 'warning', _('尚未探测') ]);
+	var checkStates = {
+		running: [ 'warning', _('测试中…') ],
+		online: [ 'success', _('已联网') ],
+		captive: [ 'danger', _('需要认证') ],
+		partial_online: [ 'warning', _('外网可达，探测不一致') ],
+		unreachable: [ 'danger', _('探测失败') ],
+		inconclusive: [ 'warning', _('无法判定') ],
+		error: [ 'danger', _('测试失败') ]
+	};
+	var running = chk && chk.state == 'running';
+	var verdict = chk ? (checkStates[chk.state] || checkStates.error)
+		: (states[def.state] || [ 'warning', _('尚未探测') ]);
 	var active = lastStatus && lastStatus.daemon_running === true;
 
 	return E('article', { 'class': 'cbi-section pk-line-card' }, [
 		E('header', { 'class': 'pk-line-heading' }, [ E('h4', {}, def.title), badge(verdict) ]),
 		E('dl', { 'class': 'pk-line-facts' }, [
-			E('dt', {}, _('出口网卡')), E('dd', {}, info.device || def.device || _('自动选择')),
-			E('dt', {}, _('IPv4')), E('dd', {}, def.source || info.ip || '—'),
+			E('dt', {}, _('出口网卡')), E('dd', {}, (chk && chk.device) || info.device || def.device || _('自动选择')),
+			E('dt', {}, _('IPv4')), E('dd', {}, (chk && chk.source) || def.source || info.ip || '—'),
 			E('dt', {}, _('设备槽位')), E('dd', {}, def.ua == 'mobile' ? _('手机槽') : _('电脑槽')),
-			E('dt', {}, _('最近探测')), E('dd', {}, def.lastProbe || '—')
+			E('dt', {}, chk && chk.time ? _('手动测试') : _('最近探测')),
+			E('dd', {}, (chk && chk.time) || def.lastProbe || '—')
 		]),
-		def.detail && def.state != 'online' ? E('p', { 'class': 'cbi-value-description' }, def.detail) : '',
+		chk ? renderCheckResult(chk) : (def.detail && def.state != 'online'
+			? E('p', { 'class': 'cbi-value-description' }, def.detail) : ''),
 		E('div', { 'class': 'pk-line-actions' }, [
-			E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button',
-				'click': ui.createHandlerFn(view, 'handleLineCheck', def.name) }, _('探测')),
 			E('button', Object.assign({ 'class': 'btn cbi-button cbi-button-action', 'type': 'button',
-				'click': ui.createHandlerFn(view, 'handleRetry', def.name) }, active ? {} : { 'disabled': '' }), _('立即重试')),
+				'click': function() { return view.handleLineCheck(def.name); } },
+				running ? { 'disabled': '' } : {}), running ? _('测试中…') : _('联通测试')),
+			E('button', Object.assign({ 'class': 'btn cbi-button cbi-button-action', 'type': 'button',
+				'title': _('让守护进程立即检查，掉线时尝试认证'),
+				'click': ui.createHandlerFn(view, 'handleRetry', def.name) }, active ? {} : { 'disabled': '' }), _('尝试认证')),
 			E('button', { 'class': 'btn cbi-button cbi-button-negative', 'type': 'button',
 				'click': ui.createHandlerFn(view, 'handleForceOffline', def.name) }, _('下线'))
 		])
@@ -257,20 +260,8 @@ function lineCol(def, info, chk, view) {
 
 function renderPanels() {
 	return E('div', { 'class': 'pk-line-grid' }, lines.map(function(line, i) {
-		return lineCol(line, infos[i] || {}, checks[i], panelView);
+		return lineCol(line, infos[i] || {}, checks[line.name], panelView);
 	}));
-}
-
-// 逐条线路探测(带该线路的网卡/源 IP, 各探各的)
-function probeLines(defs) {
-	var reqs = [];
-
-	for (var i = 0; i < defs.length; i++)
-		reqs.push(callRunCheck(defs[i].device || '', defs[i].configuredSource || '', defs[i].name).catch(function(e) {
-			return { output: '网络联通测试执行失败: ' + e };
-		}));
-
-	return reqs.length ? Promise.all(reqs) : Promise.resolve([]);
 }
 
 function fetchInfos(defs) {
@@ -285,8 +276,6 @@ function fetchInfos(defs) {
 }
 
 // 重绘状态卡动态部分(用已有数据, 不触发新的探测)。
-// 注意: 不含探测日志详情 —— 它在 checkDetailEl 里, 由 paintCheckDetail 单独更新,
-// 避免 5 秒轮询重建 <details> 把用户展开的内容打回收起状态
 function paintStatus(status) {
 	if (statusBodyEl) {
 		statusBodyEl.innerHTML = '';
@@ -522,32 +511,16 @@ return view.extend({
 		}
 	},
 
-	// 网络联通测试: 逐条线路只探测, 不登录
-	handleCheck: function() {
-		checking = true;
-		paintStatus(lastStatus);
-		paintPanels();
-
-		return probeLines(lines).then(function(list) {
-			checking = false;
-			checks = list;
-			paintStatus(lastStatus);
-			paintCheckDetail();
-			paintPanels();
-		});
-	},
-
-	// 强制下线本机(新版门户令牌 API, 守护进程自动完成拿令牌→查本机→下线)
 	handleLineCheck: function(name) {
-		var i = lines.findIndex(function(line) { return line.name == name; });
-		if (i < 0 || checking)
+		if (!lines.some(function(line) { return line.name == name; }) ||
+		    (checks[name] && checks[name].state == 'running'))
 			return;
-		checking = true;
-		return probeLines([lines[i]]).then(function(result) {
-			checks[i] = result[0];
-			paintCheckDetail(i);
-		}).finally(function() {
-			checking = false;
+
+		checks[name] = { state: 'running', detail: _('正在通过该线路测试外网连通性…') };
+		paintPanels();
+		return probeLine(name).then(function(result) {
+			result.time = new Date().toLocaleTimeString();
+			checks[name] = result;
 			paintPanels();
 		});
 	},
@@ -620,8 +593,8 @@ return view.extend({
 			var st = r[0];
 			var defs = lineDefs(st);
 
-			return Promise.all([ fetchInfos(defs), probeLines(defs) ]).then(function(x) {
-				return { status: st, ifaces: r[1] || {}, log: r[2] || {}, lines: defs, infos: x[0], checks: x[1] };
+			return fetchInfos(defs).then(function(infos) {
+				return { status: st, ifaces: r[1] || {}, log: r[2] || {}, lines: defs, infos: infos };
 			});
 		});
 	},
@@ -632,7 +605,7 @@ return view.extend({
 			SELF_URL = data.status.self_url;
 		lines = data.lines || [];
 		infos = data.infos || [];
-		checks = data.checks || [];
+		checks = {};
 
 		var ifs = (data.ifaces && data.ifaces.interfaces) ? data.ifaces.interfaces : [];
 		var extra = (data.ifaces && data.ifaces.extra) ? data.ifaces.extra : [];
@@ -658,7 +631,8 @@ return view.extend({
 					'.pk-line-card{margin:0;padding:1rem;border:1px solid var(--border-color,#8885);border-radius:.5rem}' +
 					'.pk-line-heading,.pk-line-actions{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap}' +
 					'.pk-line-heading h4{margin:.25em 0}.pk-line-facts{display:grid;grid-template-columns:7em minmax(0,1fr);gap:.4em .8em;margin:1em 0}' +
-					'.pk-line-facts dd{margin:0;overflow-wrap:anywhere}.pk-line-actions{justify-content:flex-start}'),
+					'.pk-line-facts dd{margin:0;overflow-wrap:anywhere}.pk-line-actions{justify-content:flex-start}' +
+					'.pk-line-result{margin:.6rem 0;padding:.55rem .7rem;border-inline-start:2px solid var(--border-color,#8885);overflow-wrap:anywhere}'),
 				// 一句话描述 + 版本号(红色链接, 点开跳 GitHub)
 				E('div', { 'class': 'cbi-map-descr' }, [
 					_('zaxsoft(石斧软件) portal 校园网认证小工具 —— 开机自动认证, 掉线自动重连。'),
@@ -705,10 +679,8 @@ return view.extend({
 				// 「概览」: 线路信息(含网络联通测试) + 下线指引(含强制下线)
 				makePane('overview', [
 					E('div', { 'class': 'cbi-section' }, [
-						E('h3', { 'style': 'display:flex; align-items:center' },
-							[ _('线路信息'), checkButton(self) ]),
-						(panelsBoxEl = E('div', { 'id': 'portalkeeper-panels' })),
-						(checkDetailEl = E('div', { 'id': 'portalkeeper-check-detail', 'style': 'margin-top:4px' }))
+						E('h3', {}, _('线路信息')),
+						(panelsBoxEl = E('div', { 'id': 'portalkeeper-panels' }))
 					]),
 					E('div', { 'class': 'cbi-section' }, [
 						hrow([
@@ -753,7 +725,6 @@ return view.extend({
 			]);
 
 			paintStatus(lastStatus);
-			paintCheckDetail();
 			paintPanels();
 
 			// 5 秒轮询: 刷新状态卡与线路信息(不动表单, 不重复探测, 避免打断编辑与打搅门户)

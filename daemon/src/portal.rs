@@ -178,7 +178,7 @@ fn probe_response_is_online(host: &str, path: &str, status: u16, body: &[u8]) ->
     }
 }
 
-fn summarize_probes(states: impl IntoIterator<Item = ProbeState>) -> ProbeState {
+pub fn summarize_probes(states: impl IntoIterator<Item = ProbeState>) -> ProbeState {
     let mut online = false;
     let mut captive: Option<String> = None;
     let mut error = None;
@@ -358,6 +358,14 @@ pub fn connectivity_test(client: &HttpClient, custom_probe: &str) -> (Option<boo
 }
 
 fn run_probes(client: &HttpClient, custom_probe: &str) -> ProbeState {
+    summarize_probes(
+        check_connectivity(client, custom_probe)
+            .into_iter()
+            .map(|(_, state)| state),
+    )
+}
+
+pub fn check_connectivity(client: &HttpClient, custom_probe: &str) -> Vec<(String, ProbeState)> {
     let targets = if custom_probe.trim().is_empty() {
         login_probe_targets()
     } else {
@@ -366,13 +374,15 @@ fn run_probes(client: &HttpClient, custom_probe: &str) -> ProbeState {
     thread::scope(|scope| {
         let tasks: Vec<_> = targets
             .into_iter()
-            .map(|(host, path)| scope.spawn(move || probe_one(client, &host, &path)))
+            .map(|(host, path)| {
+                let url = format!("{host}{path}");
+                (url, scope.spawn(move || probe_one(client, &host, &path)))
+            })
             .collect();
-        summarize_probes(
-            tasks
-                .into_iter()
-                .map(|task| task.join().unwrap_or(ProbeState::Inconclusive)),
-        )
+        tasks
+            .into_iter()
+            .map(|(url, task)| (url, task.join().unwrap_or(ProbeState::Inconclusive)))
+            .collect()
     })
 }
 
@@ -858,6 +868,31 @@ pub fn force_offline(
     }
 }
 
+/// 门户地址白名单校验: 自动认证只向「已确认的门户地址」提交凭据。
+/// Ok(信任的门户 origin) = 可以提交; Err(给用户看的提示) = 拒绝, 且不向门户发任何请求。
+/// monitor() 用它提前拦截(不空跑认证、不计失败/掉线次数), authenticate() 用它做最终校验;
+/// 两处共用同一判定与同一套提示文案, 避免"哪里填、填什么"说不清。
+pub fn check_portal_trust(trusted: &str, loc: &str) -> Result<String, String> {
+    let configured = parse_portal_url(trusted).and_then(|url| portal_origin(&url));
+    let candidate = portal_origin(loc);
+    match (configured, candidate) {
+        (Some(expected), Some(actual)) if expected == actual => Ok(expected),
+        (Some(expected), Some(actual)) => Err(format!(
+            "门户地址与已确认值({expected})不一致, 本次劫持跳转到 {actual}: 如学校换了门户, 请在 LuCI「认证设置 → 已确认的门户地址」更新后保存应用"
+        )),
+        (None, Some(actual)) => Err(format!(
+            "尚未确认门户地址: 请在 LuCI「认证设置 → 已确认的门户地址」填写 {actual} 后保存应用(确认前不会提交凭据)"
+        )),
+        (Some(expected), None) => Err(format!(
+            "无法从劫持响应判定门户地址(已确认值 {expected}): 请在 LuCI「认证设置 → 已确认的门户地址」核对后保存应用"
+        )),
+        (None, None) => Err(
+            "无法判定门户地址: 请在 LuCI「认证设置 → 已确认的门户地址」按浏览器里的认证地址填写后保存应用"
+                .into(),
+        ),
+    }
+}
+
 /// 完整认证流程. 返回 (成功?, code, detail)
 /// code: already / ok / badpass / conflict / unreachable / fail
 pub fn authenticate(
@@ -886,14 +921,9 @@ pub fn authenticate(
             "未发现门户，请先确认并填写门户地址".into(),
         );
     };
-    let configured = parse_portal_url(&line.trusted_portal).and_then(|url| portal_origin(&url));
-    let candidate = portal_origin(&loc);
-    let Some(origin) = configured.filter(|expected| Some(expected) == candidate.as_ref()) else {
-        return (
-            false,
-            "untrusted-portal",
-            format!("请确认门户地址 {}", candidate.unwrap_or_default()),
-        );
+    let origin = match check_portal_trust(&line.trusted_portal, &loc) {
+        Ok(origin) => origin,
+        Err(message) => return (false, "untrusted-portal", message),
     };
     let (loc, page_text, cookie) = match fetch_login_page(&client, &loc, &ua, log, Some(&origin)) {
         Ok(page) => page,
@@ -1375,6 +1405,30 @@ mod tests {
             portal_origin("http://campus.example")
         );
         assert!(portal_origin("http://campus.example@other.example").is_none());
+    }
+
+    #[test]
+    fn portal_trust_requires_confirmation_and_names_the_ui_field() {
+        // 未确认: 拒绝, 提示里必须给出要填的值和界面位置(这次线上事故的教训)
+        let err = check_portal_trust("", "http://10.255.2.249").unwrap_err();
+        assert!(err.contains("已确认的门户地址"), "{err}");
+        assert!(err.contains("http://10.255.2.249"), "{err}");
+
+        // 一致(含不带 scheme 的填写): 放行并返回信任的 origin
+        assert_eq!(
+            check_portal_trust("10.255.2.249", "http://10.255.2.249/portal/center").unwrap(),
+            "http://10.255.2.249"
+        );
+        assert_eq!(
+            check_portal_trust("http://10.255.2.249", "http://10.255.2.249:80/login").unwrap(),
+            "http://10.255.2.249"
+        );
+
+        // 不一致(学校换了门户): 拒绝, 提示里带已确认值与实际跳转值
+        let err = check_portal_trust("http://10.10.0.1", "http://10.255.2.249/portal").unwrap_err();
+        assert!(err.contains("不一致"), "{err}");
+        assert!(err.contains("http://10.10.0.1"), "{err}");
+        assert!(err.contains("http://10.255.2.249"), "{err}");
     }
 
     #[test]

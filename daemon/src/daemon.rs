@@ -386,9 +386,23 @@ fn monitor(lr: &mut LineRun, retry_count: u32, probe_url: &str) {
             lr.exhausted = false;
         }
         Some(false) => {
+            // 门户地址白名单提前校验(与 authenticate 同一判定): 未确认/不一致时凭据不会提交,
+            // 认证请求也不该发出去 —— 所以不计失败/掉线次数, 也不进入暂停重试(暂停只会让问题
+            // 静默)。保持「门户未确认」状态、每轮重新校验: 用户确认或学校换回后无需重启即可恢复。
+            if let Err(message) = portal::check_portal_trust(&lr.trusted_portal, &det) {
+                if lr.state != "untrusted" {
+                    logging::log(&format!("[{}] {}", lr.role, message));
+                }
+                lr.state = "untrusted".into();
+                lr.detail = message.clone();
+                lr.last_fail = format!("untrusted-portal: {message}");
+                lr.fail_count = 0;
+                lr.exhausted = false;
+                return;
+            }
             if lr.exhausted {
                 lr.state = "exhausted".into();
-                lr.detail = "自动重试次数已用完: 请排查后点击该线路的「立即重试」重置".into();
+                lr.detail = "自动重试次数已用完: 请排查后点击该线路的「尝试认证」重置".into();
                 logging::log(&format!("[{}] 处于暂停重试状态, 跳过本轮", lr.role));
                 return;
             }

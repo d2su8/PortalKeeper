@@ -73,6 +73,8 @@ function read_status() {
 		// 守护进程版本(状态卡「版本」链接展示用)
 		version: daemon_version(),
 		enabled: uci.get('portalkeeper', 'main', 'enabled') == '1',
+		// 自动认证的「已确认的门户地址」(空 = 未确认: 不会提交凭据, 状态卡据此醒目提示)
+		trusted_portal: portal_url,
 		// 自助管理后台(新版门户是 /self/ 下的 SPA); 配了门户地址就按它拼
 		self_url: origin != null ? origin[1] + '/self/' : DEFAULT_SELF_URL,
 		lines: []
@@ -273,7 +275,7 @@ const methods = {
 					extra = extra + ' --source ' + source;
 			}
 
-			let out = exec(CLI + ' check --timeout 6' + extra + ' 2>&1');
+			let out = exec(CLI + ' check --json --timeout 4' + extra + ' 2>&1');
 
 			if (out == null)
 				out = '无法执行 /usr/bin/portalkeeperd';
